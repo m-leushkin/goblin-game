@@ -1,0 +1,221 @@
+"""Сервер рекордов для игры «Свиньи на хвосте» (FastAPI + PostgreSQL).
+
+Запуск:  uvicorn main:app --host 127.0.0.1 --port 8000 --reload
+Зависимости: fastapi, uvicorn, psycopg2-binary
+
+Настройки через переменные окружения:
+  DATABASE_URL     (обязательно) строка подключения к PostgreSQL,
+                   например postgresql://user:pass@host:5432/dbname
+  ALLOWED_ORIGINS  адреса игры через запятую, например https://ник.github.io
+                   (по умолчанию * — разрешено всем)
+
+Таблица лидеров: лучший результат каждого игрока (имя без учёта регистра),
+сортировка по очкам (убывание), при равных очках — по дистанции (убывание),
+при равных и очках, и дистанции — кто раньше (меньший id).
+"""
+import os
+import re
+import time
+from collections import defaultdict, deque
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Optional
+
+import psycopg2
+from psycopg2.extras import RealDictCursor
+from psycopg2.pool import ThreadedConnectionPool
+
+from fastapi import FastAPI, Query, Request
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+DATABASE_URL = os.getenv("DATABASE_URL", "").strip()
+if not DATABASE_URL:
+    raise RuntimeError("Не задана переменная окружения DATABASE_URL (строка подключения к PostgreSQL)")
+# некоторые хостинги (Heroku, Render) отдают устаревшую схему postgres://
+if DATABASE_URL.startswith("postgres://"):
+    DATABASE_URL = "postgresql://" + DATABASE_URL[len("postgres://"):]
+
+ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
+MAX_SCORE = 1_000_000        # разумный потолок очков за один забег
+MAX_DISTANCE = 10_000_000    # потолок пробеганной дистанции
+POSTS_PER_MINUTE = 10        # лимит отправок результатов с одного адреса
+
+app = FastAPI(title="Свиньи на хвосте — рекорды")
+
+# CORS: браузерная игра (GitHub Pages, локальный файл) может обращаться к серверу
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=ORIGINS,
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["*"],
+)
+
+
+@app.middleware("http")
+async def allow_private_network(request: Request, call_next):
+    # Chrome просит этот заголовок, когда сайт из интернета обращается к localhost
+    response = await call_next(request)
+    response.headers["Access-Control-Allow-Private-Network"] = "true"
+    return response
+
+
+_pool = ThreadedConnectionPool(1, 10, DATABASE_URL)
+
+
+@contextmanager
+def db():
+    """Соединение из пула; транзакция фиксируется при успехе, откатывается при ошибке."""
+    conn = _pool.getconn()
+    try:
+        with conn:  # commit / rollback
+            with conn.cursor(cursor_factory=RealDictCursor) as cur:
+                yield cur
+    finally:
+        _pool.putconn(conn)
+
+
+def init_db() -> None:
+    with db() as cur:
+        cur.execute(
+            """CREATE TABLE IF NOT EXISTS scores (
+                   id        SERIAL PRIMARY KEY,
+                   username  TEXT             NOT NULL,
+                   score     INTEGER          NOT NULL,
+                   distance  DOUBLE PRECISION NOT NULL DEFAULT 0,
+                   timestamp TEXT             NOT NULL,
+                   ukey      TEXT
+               )"""
+        )
+        # миграция для уже существующей таблицы
+        cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS ukey TEXT")
+        cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS distance DOUBLE PRECISION NOT NULL DEFAULT 0")
+        # ключ имени без учёта регистра (casefold корректно работает с кириллицей)
+        cur.execute("SELECT id, username FROM scores WHERE ukey IS NULL")
+        for row in cur.fetchall():
+            cur.execute("UPDATE scores SET ukey = %s WHERE id = %s", (row["username"].casefold(), row["id"]))
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_scores_rank ON scores (score DESC, distance DESC, id ASC)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_scores_ukey ON scores (ukey)")
+
+
+init_db()
+
+# Лучший результат каждого игрока (имена без учёта регистра), топ-N:
+# очки ↓, при равенстве — дистанция ↓, затем кто раньше (id ↑)
+TOP_SQL = """
+SELECT id, username, score, distance, timestamp FROM (
+    SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY ukey ORDER BY score DESC, distance DESC, id ASC
+    ) AS rn
+    FROM scores
+) t
+WHERE rn = 1
+ORDER BY score DESC, distance DESC, id ASC
+LIMIT %s
+"""
+
+# Место результата среди лучших результатов остальных игроков
+RANK_SQL = """
+SELECT COUNT(*) + 1 AS rank FROM (
+    SELECT score, distance, ROW_NUMBER() OVER (
+        PARTITION BY ukey ORDER BY score DESC, distance DESC, id ASC
+    ) AS rn
+    FROM scores
+    WHERE ukey <> %(ukey)s
+) t
+WHERE rn = 1
+  AND (score > %(score)s OR (score = %(score)s AND distance > %(distance)s))
+"""
+
+_hits: dict[str, deque] = defaultdict(deque)
+
+
+def rate_limited(ip: str) -> bool:
+    now = time.monotonic()
+    q = _hits[ip]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= POSTS_PER_MINUTE:
+        return True
+    q.append(now)
+    return False
+
+
+class ScoreIn(BaseModel):
+    username: str = Field(min_length=1, max_length=32)
+    score: int = Field(ge=0, le=MAX_SCORE)
+    # пробеганная дистанция; необязательна — старый клиент её не шлёт
+    distance: Optional[float] = Field(default=0, ge=0, le=MAX_DISTANCE)
+
+
+def clean_name(raw: str) -> str:
+    name = re.sub(r"[\x00-\x1f\x7f]", "", raw)       # убрать управляющие символы
+    name = re.sub(r"\s+", " ", name).strip()[:16]
+    return name or "Игрок"
+
+
+@app.post("/api/scores", status_code=201)
+def add_score(item: ScoreIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    if rate_limited(ip):
+        return JSONResponse({"detail": "Слишком много запросов, подождите минуту"}, status_code=429)
+    name = clean_name(item.username)
+    ukey = name.casefold()
+    distance = float(item.distance or 0)
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with db() as cur:
+        cur.execute(
+            "INSERT INTO scores (username, score, distance, timestamp, ukey) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (name, item.score, distance, ts, ukey),
+        )
+        new_id = cur.fetchone()["id"]
+        cur.execute(RANK_SQL, {"ukey": ukey, "score": item.score, "distance": distance})
+        rank = cur.fetchone()["rank"]
+    return {"id": new_id, "username": name, "score": item.score, "distance": distance,
+            "timestamp": ts, "rank": rank}
+
+
+@app.get("/api/scores")
+def top_scores(limit: int = Query(5, ge=1, le=50)):
+    """Топ игроков (лучший результат каждого): очки ↓, затем дистанция ↓."""
+    with db() as cur:
+        cur.execute(TOP_SQL, (limit,))
+        rows = cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+INDEX = Path(__file__).with_name("index.html")   # index.html лежит рядом с main.py
+
+
+@app.get("/api/health")
+def health():
+    return {"status": "ok"}
+
+
+@app.get("/", include_in_schema=False)
+def game():
+    """По адресу сервера (http://IP:8000) открывается сама игра."""
+    if INDEX.is_file():
+        return FileResponse(INDEX, media_type="text/html")
+    return JSONResponse({"detail": "Положите index.html рядом с main.py"}, status_code=404)
+
+
+if __name__ == "__main__":
+    # Запуск кнопкой Run в PyCharm: python main.py
+    import socket
+
+    import uvicorn
+
+    port = int(os.getenv("PORT", "8000"))
+    try:  # узнаём адрес компьютера в локальной сети
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sock.connect(("8.8.8.8", 80))
+        ip = sock.getsockname()[0]
+        sock.close()
+    except OSError:
+        ip = "127.0.0.1"
+    print(f"\nИгра: http://{ip}:{port}   (на этом компьютере: http://127.0.0.1:{port})\n")
+    uvicorn.run("main:app", host="0.0.0.0", port=port, reload=False)
