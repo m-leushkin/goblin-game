@@ -191,6 +191,7 @@ INDEX = Path(__file__).with_name("index.html")   # index.html лежит ряд�
 
 
 @app.get("/api/health")
+@app.head("/api/health")
 def health():
     return {"status": "ok"}
 
