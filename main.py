@@ -45,11 +45,11 @@ POSTS_PER_MINUTE = 10        # лимит отправок результато�
 
 app = FastAPI(title="Свиньи на хвосте — рекорды")
 
-# CORS: браузерная игра (GitHub Pages, локальный файл) может обращаться к серверу
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=ORIGINS,
-    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_origins=["*"],
+    allow_credentials=True,
+    allow_methods=["*"],
     allow_headers=["*"],
 )
 
