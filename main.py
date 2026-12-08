@@ -12,13 +12,15 @@
 Таблица лидеров: лучший результат каждого игрока (имя без учёта регистра),
 сортировка по очкам (убывание), при равных очках — по дистанции (убывание),
 при равных и очках, и дистанции — кто раньше (меньший id).
+
+GET /api/scores?period=all|week — за всё время (по умолчанию) или за последние 7 дней.
 """
 import os
 import re
 import time
 from collections import defaultdict, deque
 from contextlib import contextmanager
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
@@ -26,7 +28,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 
-from fastapi import FastAPI, Query, Request
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -42,6 +44,7 @@ ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.
 MAX_SCORE = 1_000_000        # разумный потолок очков за один забег
 MAX_DISTANCE = 10_000_000    # потолок пробеганной дистанции
 POSTS_PER_MINUTE = 10        # лимит отправок результатов с одного адреса
+MAX_NAME_LEN = 28            # максимальная длина ника после очистки
 
 app = FastAPI(title="Свиньи на хвосте — рекорды")
 
@@ -116,6 +119,24 @@ ORDER BY score DESC, distance DESC, id ASC
 LIMIT %s
 """
 
+# То же самое, но учитываются только результаты не раньше заданного момента (%(since)s).
+# Фильтр стоит внутри подзапроса, поэтому для каждого игрока выбирается
+# лучший результат именно за этот период.
+# timestamp хранится как ISO-строка UTC одного и того же формата
+# (2026-01-31T12:00:00+00:00), поэтому строки сравниваются корректно.
+TOP_WEEK_SQL = """
+SELECT id, username, score, distance, timestamp FROM (
+    SELECT *, ROW_NUMBER() OVER (
+        PARTITION BY ukey ORDER BY score DESC, distance DESC, id ASC
+    ) AS rn
+    FROM scores
+    WHERE timestamp >= %(since)s
+) t
+WHERE rn = 1
+ORDER BY score DESC, distance DESC, id ASC
+LIMIT %(limit)s
+"""
+
 # Место результата среди лучших результатов остальных игроков
 RANK_SQL = """
 SELECT COUNT(*) + 1 AS rank FROM (
@@ -144,7 +165,7 @@ def rate_limited(ip: str) -> bool:
 
 
 class ScoreIn(BaseModel):
-    username: str = Field(min_length=1, max_length=32)
+    username: str = Field(min_length=1, max_length=40)
     score: int = Field(ge=0, le=MAX_SCORE)
     # пробеганная дистанция; необязательна — старый клиент её не шлёт
     distance: Optional[float] = Field(default=0, ge=0, le=MAX_DISTANCE)
@@ -152,7 +173,7 @@ class ScoreIn(BaseModel):
 
 def clean_name(raw: str) -> str:
     name = re.sub(r"[\x00-\x1f\x7f]", "", raw)       # убрать управляющие символы
-    name = re.sub(r"\s+", " ", name).strip()[:16]
+    name = re.sub(r"\s+", " ", name).strip()[:MAX_NAME_LEN]
     return name or "Игрок"
 
 
@@ -179,10 +200,23 @@ def add_score(item: ScoreIn, request: Request):
 
 
 @app.get("/api/scores")
-def top_scores(limit: int = Query(5, ge=1, le=50)):
-    """Топ игроков (лучший результат каждого): очки ↓, затем дистанция ↓."""
+def top_scores(
+    limit: int = Query(5, ge=1, le=50),
+    period: str = Query("all"),
+):
+    """Топ игроков (лучший результат каждого): очки ↓, затем дистанция ↓.
+
+    period=all  — за всё время (по умолчанию);
+    period=week — только результаты за последние 7 дней.
+    """
+    if period not in ("all", "week"):
+        raise HTTPException(status_code=422, detail="period должен быть 'all' или 'week'")
     with db() as cur:
-        cur.execute(TOP_SQL, (limit,))
+        if period == "week":
+            since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
+            cur.execute(TOP_WEEK_SQL, {"since": since, "limit": limit})
+        else:
+            cur.execute(TOP_SQL, (limit,))
         rows = cur.fetchall()
     return [dict(r) for r in rows]
 
