@@ -8,6 +8,8 @@
                    например postgresql://user:pass@host:5432/dbname
   ALLOWED_ORIGINS  адреса игры через запятую, например https://ник.github.io
                    (по умолчанию * — разрешено всем)
+  ADMIN_NICK       ник админа (защищён паролем); пусто — админ-режим выключен
+  ADMIN_PASS       пароль админа; пусто — админ-режим выключен
 
 Таблица лидеров: лучший результат каждого игрока (имя без учёта регистра),
 сортировка по очкам (убывание), при равных очках — по дистанции (убывание),
@@ -15,6 +17,8 @@
 
 GET /api/scores?period=all|week — за всё время (по умолчанию) или за последние 7 дней.
 """
+import hashlib
+import hmac
 import os
 import re
 import time
@@ -28,7 +32,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 
-from fastapi import FastAPI, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -45,6 +49,10 @@ MAX_SCORE = 1_000_000        # разумный потолок очков за �
 MAX_DISTANCE = 10_000_000    # потолок пробеганной дистанции
 POSTS_PER_MINUTE = 10        # лимит отправок результатов с одного адреса
 MAX_NAME_LEN = 28            # максимальная длина ника после очистки
+ADMIN_NICK = os.getenv("ADMIN_NICK", "").strip()
+ADMIN_PASS = os.getenv("ADMIN_PASS", "")
+ADMIN_TTL = 12 * 3600        # срок жизни админского токена, сек
+AUTH_PER_MINUTE = 5          # лимит попыток входа админа с одного адреса
 
 app = FastAPI(title="Свиньи на хвосте — рекорды")
 
@@ -177,13 +185,70 @@ def clean_name(raw: str) -> str:
     return name or "Игрок"
 
 
+ADMIN_UKEY = clean_name(ADMIN_NICK).casefold() if ADMIN_NICK and ADMIN_PASS else ""
+_ADMIN_KEY = hashlib.sha256(b"pig-admin|" + ADMIN_PASS.encode()).digest()
+if not ADMIN_UKEY:
+    print("ADMIN_NICK/ADMIN_PASS не заданы — админ-режим выключен")
+
+
+def _sign(ukey: str, exp: int) -> str:
+    return hmac.new(_ADMIN_KEY, f"{ukey}|{exp}".encode(), hashlib.sha256).hexdigest()
+
+
+def make_token(ukey: str) -> str:
+    exp = int(time.time()) + ADMIN_TTL
+    return f"{exp}.{_sign(ukey, exp)}"
+
+
+def valid_token(token: Optional[str], ukey: str) -> bool:
+    try:
+        exp_s, sig = (token or "").split(".", 1)
+        exp = int(exp_s)
+    except ValueError:
+        return False
+    return exp > time.time() and hmac.compare_digest(sig, _sign(ukey, exp))
+
+
+_auth_hits: dict[str, deque] = defaultdict(deque)
+
+
+def auth_limited(ip: str) -> bool:
+    now = time.monotonic()
+    q = _auth_hits[ip]
+    while q and now - q[0] > 60:
+        q.popleft()
+    if len(q) >= AUTH_PER_MINUTE:
+        return True
+    q.append(now)
+    return False
+
+
+class AdminIn(BaseModel):
+    nick: str = Field(max_length=100)
+    password: str = Field(max_length=200)
+
+
+@app.post("/api/admin/auth")
+def admin_auth(item: AdminIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    if auth_limited(ip):
+        return JSONResponse({"detail": "Слишком много попыток, подождите минуту"}, status_code=429)
+    ok_nick = hmac.compare_digest(clean_name(item.nick).casefold().encode(), ADMIN_UKEY.encode())
+    ok_pass = hmac.compare_digest(item.password.encode(), ADMIN_PASS.encode())
+    if not (ADMIN_UKEY and ok_nick and ok_pass):
+        return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
+    return {"ok": True, "token": make_token(ADMIN_UKEY)}
+
+
 @app.post("/api/scores", status_code=201)
-def add_score(item: ScoreIn, request: Request):
+def add_score(item: ScoreIn, request: Request, x_admin_token: Optional[str] = Header(default=None)):
     ip = request.client.host if request.client else "?"
     if rate_limited(ip):
         return JSONResponse({"detail": "Слишком много запросов, подождите минуту"}, status_code=429)
     name = clean_name(item.username)
     ukey = name.casefold()
+    if ADMIN_UKEY and ukey == ADMIN_UKEY and not valid_token(x_admin_token, ukey):
+        return JSONResponse({"detail": "Этот ник защищён паролем"}, status_code=403)
     distance = float(item.distance or 0)
     ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db() as cur:
