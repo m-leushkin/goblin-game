@@ -19,6 +19,7 @@ GET /api/scores?period=all|week — за всё время (по умолчан�
 """
 import hashlib
 import hmac
+import math
 import os
 import re
 import time
@@ -47,6 +48,7 @@ if DATABASE_URL.startswith("postgres://"):
 ORIGINS = [o.strip() for o in os.getenv("ALLOWED_ORIGINS", "*").split(",") if o.strip()]
 MAX_SCORE = 1_000_000        # разумный потолок очков за один забег
 MAX_DISTANCE = 10_000_000    # потолок пробеганной дистанции
+BIGINT_MAX = 2**63 - 1       # предел колонки score (BIGINT) для админа
 POSTS_PER_MINUTE = 10        # лимит отправок результатов с одного адреса
 MAX_NAME_LEN = 28            # максимальная длина ника после очистки
 ADMIN_NICK = os.getenv("ADMIN_NICK", "").strip()
@@ -94,7 +96,7 @@ def init_db() -> None:
             """CREATE TABLE IF NOT EXISTS scores (
                    id        SERIAL PRIMARY KEY,
                    username  TEXT             NOT NULL,
-                   score     INTEGER          NOT NULL,
+                   score     BIGINT           NOT NULL,
                    distance  DOUBLE PRECISION NOT NULL DEFAULT 0,
                    timestamp TEXT             NOT NULL,
                    ukey      TEXT
@@ -103,6 +105,7 @@ def init_db() -> None:
         # миграция для уже существующей таблицы
         cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS ukey TEXT")
         cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS distance DOUBLE PRECISION NOT NULL DEFAULT 0")
+        cur.execute("ALTER TABLE scores ALTER COLUMN score TYPE BIGINT")
         # ключ имени без учёта регистра (casefold корректно работает с кириллицей)
         cur.execute("SELECT id, username FROM scores WHERE ukey IS NULL")
         for row in cur.fetchall():
@@ -177,6 +180,11 @@ class ScoreIn(BaseModel):
     score: int = Field(ge=0, le=MAX_SCORE)
     # пробеганная дистанция; необязательна — старый клиент её не шлёт
     distance: Optional[float] = Field(default=0, ge=0, le=MAX_DISTANCE)
+
+
+class AdminScoreIn(BaseModel):
+    score: int = Field(ge=0, le=BIGINT_MAX)
+    meters: Optional[float] = Field(default=0, ge=0)
 
 
 def clean_name(raw: str) -> str:
@@ -264,6 +272,29 @@ def add_score(item: ScoreIn, request: Request, x_admin_token: Optional[str] = He
             "timestamp": ts, "rank": rank}
 
 
+@app.post("/api/admin/set_score")
+def admin_set_score(item: AdminScoreIn, x_admin_token: Optional[str] = Header(default=None)):
+    if not ADMIN_UKEY or not valid_token(x_admin_token, ADMIN_UKEY):
+        return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
+    distance = float(item.meters or 0)
+    if not math.isfinite(distance):
+        raise HTTPException(status_code=422, detail="meters должно быть конечным числом")
+    name = clean_name(ADMIN_NICK)
+    ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    with db() as cur:
+        cur.execute("DELETE FROM scores WHERE ukey = %s", (ADMIN_UKEY,))
+        cur.execute(
+            "INSERT INTO scores (username, score, distance, timestamp, ukey) "
+            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
+            (name, item.score, distance, ts, ADMIN_UKEY),
+        )
+        new_id = cur.fetchone()["id"]
+        cur.execute(RANK_SQL, {"ukey": ADMIN_UKEY, "score": item.score, "distance": distance})
+        rank = cur.fetchone()["rank"]
+    return {"id": new_id, "username": name, "score": item.score, "distance": distance,
+            "timestamp": ts, "rank": rank, "is_admin": True}
+
+
 @app.get("/api/scores")
 def top_scores(
     limit: int = Query(5, ge=1, le=50),
@@ -283,7 +314,12 @@ def top_scores(
         else:
             cur.execute(TOP_SQL, (limit,))
         rows = cur.fetchall()
-    return [dict(r) for r in rows]
+    out = []
+    for r in rows:
+        d = dict(r)
+        d["is_admin"] = bool(ADMIN_UKEY) and d["username"].casefold() == ADMIN_UKEY
+        out.append(d)
+    return out
 
 
 INDEX = Path(__file__).with_name("index.html")   # index.html лежит рядом с main.py
