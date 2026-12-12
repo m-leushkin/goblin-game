@@ -18,8 +18,9 @@
 
 GET /api/scores?period=all|week[&limit=N] — за всё время (по умолчанию) или за последние 7 дней;
 без limit возвращаются ВСЕ обычные игроки.
-POST /api/scores — результат; необязательный player_id привязывает записи к браузеру.
-POST /api/player/rename — {"player_id", "new_nick"}: смена ника во всех записях игрока.
+POST /api/scores — результат; с player_id у игрока ровно одна строка (ник и лучший результат обновляются).
+POST /api/player/rename — {"player_id", "new_nick"[, "old_nick"]}: смена ника в той же строке.
+DELETE /api/admin/scores/{id}[?all=true] — удаление записи обычного игрока (только админ).
 """
 import hashlib
 import hmac
@@ -140,8 +141,6 @@ LIMIT %(limit)s
 """
 
 # То же самое, но учитываются только результаты не раньше заданного момента (%(since)s).
-# Фильтр стоит внутри подзапроса, поэтому для каждого игрока выбирается
-# лучший результат именно за этот период.
 # timestamp хранится как ISO-строка UTC одного и того же формата
 # (2026-01-31T12:00:00+00:00), поэтому строки сравниваются корректно.
 TOP_WEEK_SQL = """
@@ -203,6 +202,8 @@ class ScoreIn(BaseModel):
 class RenameIn(BaseModel):
     player_id: str = Field(min_length=1, max_length=100)
     new_nick: str = Field(min_length=1, max_length=100)
+    # прежний ник: нужен, если записи игрока ещё не привязаны к player_id
+    old_nick: Optional[str] = Field(default=None, max_length=100)
 
 
 class AdminScoreIn(BaseModel):
@@ -276,25 +277,59 @@ def admin_auth(item: AdminIn, request: Request):
     return {"ok": True, "token": make_token(ADMIN_UKEY)}
 
 
-def bind_player(cur, pid: str, name: str, ukey: str) -> Optional[str]:
-    """Привязывает записи к player_id. Возвращает текст ошибки, если ник занят другим игроком."""
-    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (ukey,))
-    cur.execute("SELECT ukey FROM scores WHERE player_id = %s ORDER BY id DESC LIMIT 1", (pid,))
-    own = cur.fetchone()
+def lock(cur, *keys: str) -> None:
+    """Блокировки на время транзакции (в одном порядке — без взаимных блокировок)."""
+    for k in sorted(set(keys)):
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (k,))
+
+
+def best_first(rows: list) -> list:
+    return sorted(rows, key=lambda r: (-r["score"], -r["distance"], r["id"]))
+
+
+def save_player_score(cur, pid: str, name: str, ukey: str, score: int, distance: float, ts: str):
+    """Одна строка на player_id: ищет по player_id, обновляет ник и лучший результат.
+
+    Возвращает (id строки, текст ошибки или None).
+    """
+    lock(cur, "p:" + pid, "u:" + ukey)
+    cur.execute("SELECT id, score, distance, ukey FROM scores WHERE player_id = %s", (pid,))
+    own = cur.fetchall()
     cur.execute(
         "SELECT 1 FROM scores WHERE ukey = %s AND player_id IS NOT NULL AND player_id <> %s LIMIT 1",
         (ukey, pid),
     )
     if cur.fetchone():
-        return "Ник занят другим игроком"
-    if own:  # игрок уже есть в таблице — обновляем ник во всех его записях
-        cur.execute("UPDATE scores SET username = %s, ukey = %s WHERE player_id = %s", (name, ukey, pid))
-    # старые записи с таким ником без player_id переходят к этому игроку
-    cur.execute(
-        "UPDATE scores SET player_id = %s, username = %s WHERE ukey = %s AND player_id IS NULL",
-        (pid, name, ukey),
-    )
-    return None
+        return None, "Ник занят другим игроком"
+    # старые записи с таким ником без player_id переходят к игроку
+    cur.execute("SELECT id, score, distance, ukey FROM scores WHERE ukey = %s AND player_id IS NULL", (ukey,))
+    legacy = cur.fetchall()
+    if own and legacy and not any(r["ukey"] == ukey for r in own):
+        return None, "Ник занят другим игроком"
+    rows = best_first(own + legacy)
+    if not rows:
+        cur.execute(
+            "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (name, score, distance, ts, ukey, pid),
+        )
+        return cur.fetchone()["id"], None
+    keep = rows[0]
+    extra = [r["id"] for r in rows[1:]]
+    if extra:
+        cur.execute("DELETE FROM scores WHERE id = ANY(%s)", (extra,))
+    if (score, distance) > (keep["score"], keep["distance"]):
+        cur.execute(
+            "UPDATE scores SET username = %s, ukey = %s, player_id = %s, score = %s, distance = %s, "
+            "timestamp = %s WHERE id = %s",
+            (name, ukey, pid, score, distance, ts, keep["id"]),
+        )
+    else:
+        cur.execute(
+            "UPDATE scores SET username = %s, ukey = %s, player_id = %s WHERE id = %s",
+            (name, ukey, pid, keep["id"]),
+        )
+    return keep["id"], None
 
 
 @app.post("/api/scores", status_code=201)
@@ -312,18 +347,22 @@ def add_score(item: ScoreIn, request: Request, x_admin_token: Optional[str] = He
     ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db() as cur:
         if pid:
-            err = bind_player(cur, pid, name, ukey)
+            new_id, err = save_player_score(cur, pid, name, ukey, item.score, distance, ts)
             if err:
                 return JSONResponse({"detail": err}, status_code=409)
-        cur.execute(
-            "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
-            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-            (name, item.score, distance, ts, ukey, pid),
-        )
-        new_id = cur.fetchone()["id"]
+        else:
+            cur.execute(
+                "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
+                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+                (name, item.score, distance, ts, ukey, None),
+            )
+            new_id = cur.fetchone()["id"]
         rank = None
         if not is_admin_nick:
-            cur.execute(RANK_SQL, {"ukey": ukey, "score": item.score, "distance": distance, "admin": ADMIN_UKEY})
+            cur.execute("SELECT score, distance FROM scores WHERE id = %s", (new_id,))
+            best = cur.fetchone()
+            cur.execute(RANK_SQL, {"ukey": ukey, "score": best["score"], "distance": best["distance"],
+                                   "admin": ADMIN_UKEY})
             rank = cur.fetchone()["rank"]
     return {"id": new_id, "username": name, "score": item.score, "distance": distance,
             "timestamp": ts, "rank": rank, "player_id": pid}
@@ -341,24 +380,43 @@ def rename_player(item: RenameIn, request: Request):
     ukey = name.casefold()
     if ADMIN_UKEY and ukey == ADMIN_UKEY:
         return JSONResponse({"detail": "Этот ник защищён паролем"}, status_code=403)
+    old_ukey = clean_name(item.old_nick).casefold() if item.old_nick else None
+    if ADMIN_UKEY and old_ukey == ADMIN_UKEY:
+        return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
     with db() as cur:
-        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (ukey,))
-        cur.execute("SELECT ukey FROM scores WHERE player_id = %s ORDER BY id DESC LIMIT 1", (pid,))
-        own = cur.fetchone()
+        lock(cur, "p:" + pid, "u:" + ukey, *(["u:" + old_ukey] if old_ukey else []))
+        cur.execute("SELECT id, score, distance, ukey FROM scores WHERE player_id = %s", (pid,))
+        own = cur.fetchall()
+        if not own and old_ukey:  # записи ещё не привязаны к player_id — берём по прежнему нику
+            cur.execute(
+                "SELECT id, score, distance, ukey FROM scores WHERE ukey = %s AND player_id IS NULL",
+                (old_ukey,),
+            )
+            own = cur.fetchall()
         if not own:
             return JSONResponse({"detail": "Игрок не найден"}, status_code=404)
-        if ADMIN_UKEY and own["ukey"] == ADMIN_UKEY:
+        if ADMIN_UKEY and any(r["ukey"] == ADMIN_UKEY for r in own):
             return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
-        if own["ukey"] != ukey:
-            cur.execute(
-                "SELECT 1 FROM scores WHERE ukey = %s AND (player_id IS NULL OR player_id <> %s) LIMIT 1",
-                (ukey, pid),
-            )
-            if cur.fetchone():
-                return JSONResponse({"detail": "Ник занят другим игроком"}, status_code=409)
-        cur.execute("UPDATE scores SET username = %s, ukey = %s WHERE player_id = %s", (name, ukey, pid))
-        updated = cur.rowcount
-    return {"ok": True, "player_id": pid, "username": name, "updated": updated}
+        # хвосты со старым ником без player_id сливаем в ту же строку, чтобы дубль не остался
+        cur.execute(
+            "SELECT id, score, distance, ukey FROM scores WHERE ukey = ANY(%s) AND player_id IS NULL",
+            (list({r["ukey"] for r in own}),),
+        )
+        merged = {r["id"]: r for r in own}
+        merged.update({r["id"]: r for r in cur.fetchall()})
+        rows = best_first(list(merged.values()))
+        ids = [r["id"] for r in rows]
+        cur.execute("SELECT 1 FROM scores WHERE ukey = %s AND id <> ALL(%s) LIMIT 1", (ukey, ids))
+        if cur.fetchone():
+            return JSONResponse({"detail": "Ник занят другим игроком"}, status_code=409)
+        keep = rows[0]
+        if len(ids) > 1:
+            cur.execute("DELETE FROM scores WHERE id = ANY(%s)", (ids[1:],))
+        cur.execute(
+            "UPDATE scores SET username = %s, ukey = %s, player_id = %s WHERE id = %s",
+            (name, ukey, pid, keep["id"]),
+        )
+    return {"ok": True, "player_id": pid, "username": name, "id": keep["id"], "updated": 1}
 
 
 @app.post("/api/admin/set_score")
@@ -381,6 +439,34 @@ def admin_set_score(item: AdminScoreIn, x_admin_token: Optional[str] = Header(de
     return {"id": new_id, "username": name, "score": item.score, "distance": distance,
             "meters": distance, "timestamp": ts, "rank": None, "place": None,
             "is_admin": True, "is_pinned": True}
+
+
+@app.delete("/api/admin/scores/{score_id}")
+def admin_delete_score(
+    score_id: int,
+    all_records: bool = Query(False, alias="all"),
+    x_admin_token: Optional[str] = Header(default=None),
+):
+    """Удаляет запись обычного игрока (только админ).
+
+    all=true — удалить все записи этого игрока (по нику), иначе только запись с этим id.
+    Запись админа удалить этим роутом нельзя.
+    """
+    if not ADMIN_UKEY or not valid_token(x_admin_token, ADMIN_UKEY):
+        return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
+    with db() as cur:
+        cur.execute("SELECT id, username, ukey FROM scores WHERE id = %s", (score_id,))
+        row = cur.fetchone()
+        if not row:
+            return JSONResponse({"detail": "Запись не найдена"}, status_code=404)
+        if row["ukey"] == ADMIN_UKEY or row["username"].casefold() == ADMIN_UKEY:
+            return JSONResponse({"detail": "Запись админа удалять нельзя"}, status_code=403)
+        if all_records and row["ukey"]:
+            cur.execute("DELETE FROM scores WHERE ukey = %s", (row["ukey"],))
+        else:
+            cur.execute("DELETE FROM scores WHERE id = %s", (score_id,))
+        deleted = cur.rowcount
+    return {"ok": True, "id": row["id"], "username": row["username"], "deleted": deleted}
 
 
 @app.get("/api/scores")
