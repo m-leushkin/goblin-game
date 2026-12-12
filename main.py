@@ -11,11 +11,15 @@
   ADMIN_NICK       ник админа (защищён паролем); пусто — админ-режим выключен
   ADMIN_PASS       пароль админа; пусто — админ-режим выключен
 
-Таблица лидеров: лучший результат каждого игрока (имя без учёта регистра),
+Таблица лидеров: лучший результат каждого обычного игрока (имя без учёта регистра),
 сортировка по очкам (убывание), при равных очках — по дистанции (убывание),
 при равных и очках, и дистанции — кто раньше (меньший id).
+Админ в нумерацию мест не входит: его запись возвращается первой с is_admin/is_pinned.
 
-GET /api/scores?period=all|week — за всё время (по умолчанию) или за последние 7 дней.
+GET /api/scores?period=all|week[&limit=N] — за всё время (по умолчанию) или за последние 7 дней;
+без limit возвращаются ВСЕ обычные игроки.
+POST /api/scores — результат; необязательный player_id привязывает записи к браузеру.
+POST /api/player/rename — {"player_id", "new_nick"}: смена ника во всех записях игрока.
 """
 import hashlib
 import hmac
@@ -99,11 +103,13 @@ def init_db() -> None:
                    score     BIGINT           NOT NULL,
                    distance  DOUBLE PRECISION NOT NULL DEFAULT 0,
                    timestamp TEXT             NOT NULL,
-                   ukey      TEXT
+                   ukey      TEXT,
+                   player_id TEXT
                )"""
         )
         # миграция для уже существующей таблицы
         cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS ukey TEXT")
+        cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS player_id TEXT")
         cur.execute("ALTER TABLE scores ADD COLUMN IF NOT EXISTS distance DOUBLE PRECISION NOT NULL DEFAULT 0")
         cur.execute("ALTER TABLE scores ALTER COLUMN score TYPE BIGINT")
         # ключ имени без учёта регистра (casefold корректно работает с кириллицей)
@@ -112,22 +118,25 @@ def init_db() -> None:
             cur.execute("UPDATE scores SET ukey = %s WHERE id = %s", (row["username"].casefold(), row["id"]))
         cur.execute("CREATE INDEX IF NOT EXISTS idx_scores_rank ON scores (score DESC, distance DESC, id ASC)")
         cur.execute("CREATE INDEX IF NOT EXISTS idx_scores_ukey ON scores (ukey)")
+        cur.execute("CREATE INDEX IF NOT EXISTS idx_scores_player ON scores (player_id)")
 
 
 init_db()
 
-# Лучший результат каждого игрока (имена без учёта регистра), топ-N:
-# очки ↓, при равенстве — дистанция ↓, затем кто раньше (id ↑)
+# Лучший результат каждого обычного игрока (админ исключён):
+# очки ↓, при равенстве — дистанция ↓, затем кто раньше (id ↑).
+# LIMIT NULL в PostgreSQL означает «без ограничения».
 TOP_SQL = """
 SELECT id, username, score, distance, timestamp FROM (
     SELECT *, ROW_NUMBER() OVER (
         PARTITION BY ukey ORDER BY score DESC, distance DESC, id ASC
     ) AS rn
     FROM scores
+    WHERE ukey IS DISTINCT FROM %(admin)s
 ) t
 WHERE rn = 1
 ORDER BY score DESC, distance DESC, id ASC
-LIMIT %s
+LIMIT %(limit)s
 """
 
 # То же самое, но учитываются только результаты не раньше заданного момента (%(since)s).
@@ -141,24 +150,31 @@ SELECT id, username, score, distance, timestamp FROM (
         PARTITION BY ukey ORDER BY score DESC, distance DESC, id ASC
     ) AS rn
     FROM scores
-    WHERE timestamp >= %(since)s
+    WHERE timestamp >= %(since)s AND ukey IS DISTINCT FROM %(admin)s
 ) t
 WHERE rn = 1
 ORDER BY score DESC, distance DESC, id ASC
 LIMIT %(limit)s
 """
 
-# Место результата среди лучших результатов остальных игроков
+# Место результата среди лучших результатов остальных обычных игроков (админ не считается)
 RANK_SQL = """
 SELECT COUNT(*) + 1 AS rank FROM (
     SELECT score, distance, ROW_NUMBER() OVER (
         PARTITION BY ukey ORDER BY score DESC, distance DESC, id ASC
     ) AS rn
     FROM scores
-    WHERE ukey <> %(ukey)s
+    WHERE ukey <> %(ukey)s AND ukey IS DISTINCT FROM %(admin)s
 ) t
 WHERE rn = 1
   AND (score > %(score)s OR (score = %(score)s AND distance > %(distance)s))
+"""
+
+ADMIN_SQL = """
+SELECT id, username, score, distance, timestamp FROM scores
+WHERE ukey = %s
+ORDER BY score DESC, distance DESC, id ASC
+LIMIT 1
 """
 
 _hits: dict[str, deque] = defaultdict(deque)
@@ -180,6 +196,13 @@ class ScoreIn(BaseModel):
     score: int = Field(ge=0, le=MAX_SCORE)
     # пробеганная дистанция; необязательна — старый клиент её не шлёт
     distance: Optional[float] = Field(default=0, ge=0, le=MAX_DISTANCE)
+    # ID игрока из браузера; необязателен — старый клиент его не шлёт
+    player_id: Optional[str] = Field(default=None, max_length=100)
+
+
+class RenameIn(BaseModel):
+    player_id: str = Field(min_length=1, max_length=100)
+    new_nick: str = Field(min_length=1, max_length=100)
 
 
 class AdminScoreIn(BaseModel):
@@ -191,6 +214,11 @@ def clean_name(raw: str) -> str:
     name = re.sub(r"[\x00-\x1f\x7f]", "", raw)       # убрать управляющие символы
     name = re.sub(r"\s+", " ", name).strip()[:MAX_NAME_LEN]
     return name or "Игрок"
+
+
+def clean_pid(raw: Optional[str]) -> Optional[str]:
+    pid = (raw or "").strip()
+    return pid if re.fullmatch(r"[A-Za-z0-9_-]{8,64}", pid) else None
 
 
 ADMIN_UKEY = clean_name(ADMIN_NICK).casefold() if ADMIN_NICK and ADMIN_PASS else ""
@@ -248,6 +276,27 @@ def admin_auth(item: AdminIn, request: Request):
     return {"ok": True, "token": make_token(ADMIN_UKEY)}
 
 
+def bind_player(cur, pid: str, name: str, ukey: str) -> Optional[str]:
+    """Привязывает записи к player_id. Возвращает текст ошибки, если ник занят другим игроком."""
+    cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (ukey,))
+    cur.execute("SELECT ukey FROM scores WHERE player_id = %s ORDER BY id DESC LIMIT 1", (pid,))
+    own = cur.fetchone()
+    cur.execute(
+        "SELECT 1 FROM scores WHERE ukey = %s AND player_id IS NOT NULL AND player_id <> %s LIMIT 1",
+        (ukey, pid),
+    )
+    if cur.fetchone():
+        return "Ник занят другим игроком"
+    if own:  # игрок уже есть в таблице — обновляем ник во всех его записях
+        cur.execute("UPDATE scores SET username = %s, ukey = %s WHERE player_id = %s", (name, ukey, pid))
+    # старые записи с таким ником без player_id переходят к этому игроку
+    cur.execute(
+        "UPDATE scores SET player_id = %s, username = %s WHERE ukey = %s AND player_id IS NULL",
+        (pid, name, ukey),
+    )
+    return None
+
+
 @app.post("/api/scores", status_code=201)
 def add_score(item: ScoreIn, request: Request, x_admin_token: Optional[str] = Header(default=None)):
     ip = request.client.host if request.client else "?"
@@ -255,21 +304,61 @@ def add_score(item: ScoreIn, request: Request, x_admin_token: Optional[str] = He
         return JSONResponse({"detail": "Слишком много запросов, подождите минуту"}, status_code=429)
     name = clean_name(item.username)
     ukey = name.casefold()
-    if ADMIN_UKEY and ukey == ADMIN_UKEY and not valid_token(x_admin_token, ukey):
+    is_admin_nick = bool(ADMIN_UKEY) and ukey == ADMIN_UKEY
+    if is_admin_nick and not valid_token(x_admin_token, ukey):
         return JSONResponse({"detail": "Этот ник защищён паролем"}, status_code=403)
+    pid = None if is_admin_nick else clean_pid(item.player_id)
     distance = float(item.distance or 0)
     ts = datetime.now(timezone.utc).isoformat(timespec="seconds")
     with db() as cur:
+        if pid:
+            err = bind_player(cur, pid, name, ukey)
+            if err:
+                return JSONResponse({"detail": err}, status_code=409)
         cur.execute(
-            "INSERT INTO scores (username, score, distance, timestamp, ukey) "
-            "VALUES (%s, %s, %s, %s, %s) RETURNING id",
-            (name, item.score, distance, ts, ukey),
+            "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
+            "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
+            (name, item.score, distance, ts, ukey, pid),
         )
         new_id = cur.fetchone()["id"]
-        cur.execute(RANK_SQL, {"ukey": ukey, "score": item.score, "distance": distance})
-        rank = cur.fetchone()["rank"]
+        rank = None
+        if not is_admin_nick:
+            cur.execute(RANK_SQL, {"ukey": ukey, "score": item.score, "distance": distance, "admin": ADMIN_UKEY})
+            rank = cur.fetchone()["rank"]
     return {"id": new_id, "username": name, "score": item.score, "distance": distance,
-            "timestamp": ts, "rank": rank}
+            "timestamp": ts, "rank": rank, "player_id": pid}
+
+
+@app.post("/api/player/rename")
+def rename_player(item: RenameIn, request: Request):
+    ip = request.client.host if request.client else "?"
+    if rate_limited(ip):
+        return JSONResponse({"detail": "Слишком много запросов, подождите минуту"}, status_code=429)
+    pid = clean_pid(item.player_id)
+    if not pid:
+        raise HTTPException(status_code=422, detail="Некорректный player_id")
+    name = clean_name(item.new_nick)
+    ukey = name.casefold()
+    if ADMIN_UKEY and ukey == ADMIN_UKEY:
+        return JSONResponse({"detail": "Этот ник защищён паролем"}, status_code=403)
+    with db() as cur:
+        cur.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", (ukey,))
+        cur.execute("SELECT ukey FROM scores WHERE player_id = %s ORDER BY id DESC LIMIT 1", (pid,))
+        own = cur.fetchone()
+        if not own:
+            return JSONResponse({"detail": "Игрок не найден"}, status_code=404)
+        if ADMIN_UKEY and own["ukey"] == ADMIN_UKEY:
+            return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
+        if own["ukey"] != ukey:
+            cur.execute(
+                "SELECT 1 FROM scores WHERE ukey = %s AND (player_id IS NULL OR player_id <> %s) LIMIT 1",
+                (ukey, pid),
+            )
+            if cur.fetchone():
+                return JSONResponse({"detail": "Ник занят другим игроком"}, status_code=409)
+        cur.execute("UPDATE scores SET username = %s, ukey = %s WHERE player_id = %s", (name, ukey, pid))
+        updated = cur.rowcount
+    return {"ok": True, "player_id": pid, "username": name, "updated": updated}
 
 
 @app.post("/api/admin/set_score")
@@ -289,35 +378,44 @@ def admin_set_score(item: AdminScoreIn, x_admin_token: Optional[str] = Header(de
             (name, item.score, distance, ts, ADMIN_UKEY),
         )
         new_id = cur.fetchone()["id"]
-        cur.execute(RANK_SQL, {"ukey": ADMIN_UKEY, "score": item.score, "distance": distance})
-        rank = cur.fetchone()["rank"]
     return {"id": new_id, "username": name, "score": item.score, "distance": distance,
-            "timestamp": ts, "rank": rank, "is_admin": True}
+            "meters": distance, "timestamp": ts, "rank": None, "place": None,
+            "is_admin": True, "is_pinned": True}
 
 
 @app.get("/api/scores")
 def top_scores(
-    limit: int = Query(5, ge=1, le=50),
+    limit: Optional[int] = Query(None, ge=1, le=1_000_000),
     period: str = Query("all"),
 ):
-    """Топ игроков (лучший результат каждого): очки ↓, затем дистанция ↓.
+    """Почётная запись админа (первой, без места) + обычные игроки с полем place.
 
+    limit не задан — возвращаются ВСЕ обычные игроки; задан — только первые N.
     period=all  — за всё время (по умолчанию);
-    period=week — только результаты за последние 7 дней.
+    period=week — только результаты обычных игроков за последние 7 дней.
+    Запись админа возвращается всегда, независимо от period и limit.
     """
     if period not in ("all", "week"):
         raise HTTPException(status_code=422, detail="period должен быть 'all' или 'week'")
     with db() as cur:
         if period == "week":
             since = (datetime.now(timezone.utc) - timedelta(days=7)).isoformat(timespec="seconds")
-            cur.execute(TOP_WEEK_SQL, {"since": since, "limit": limit})
+            cur.execute(TOP_WEEK_SQL, {"since": since, "limit": limit, "admin": ADMIN_UKEY})
         else:
-            cur.execute(TOP_SQL, (limit,))
+            cur.execute(TOP_SQL, {"limit": limit, "admin": ADMIN_UKEY})
         rows = cur.fetchall()
+        adm = None
+        if ADMIN_UKEY:
+            cur.execute(ADMIN_SQL, (ADMIN_UKEY,))
+            adm = cur.fetchone()
     out = []
-    for r in rows:
+    if adm:
+        a = dict(adm)
+        a.update(meters=a["distance"], place=None, is_admin=True, is_pinned=True)
+        out.append(a)
+    for i, r in enumerate(rows, 1):
         d = dict(r)
-        d["is_admin"] = bool(ADMIN_UKEY) and d["username"].casefold() == ADMIN_UKEY
+        d.update(place=i, is_admin=False, is_pinned=False)
         out.append(d)
     return out
 
