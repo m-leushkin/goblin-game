@@ -81,6 +81,7 @@ body{min-height:100vh;min-height:100dvh;align-items:center}
 body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-rendering:optimizeLegibility}
 .lr.adm{border:2.5px solid #ffd23f;background:linear-gradient(100deg,rgba(255,210,63,.5),rgba(255,61,113,.38) 55%,rgba(57,255,136,.32));box-shadow:0 0 14px #ffd23f,0 0 30px rgba(255,61,113,.7),inset 0 0 14px rgba(255,255,255,.25);animation:admg 1.6s ease-in-out infinite alternate}
 .lr.adm span{color:#fff2a8}
+.lr .dl{background:none;border:0;box-shadow:none;min-width:0;margin:0;padding:0 4px;font-size:14px;line-height:1;cursor:pointer;opacity:.55;flex:none;-webkit-text-stroke:0}.lr .dl:hover{opacity:1}
 .xo{animation:axo .35s ease forwards!important}
 @keyframes axo{to{opacity:0;transform:translateY(-10px) scale(.96)}}
 @keyframes axt{0%{opacity:0;transform:translate(-50%,-14px)}12%,80%{opacity:1;transform:translate(-50%,0)}100%{opacity:0;transform:translate(-50%,-8px)}}
@@ -103,7 +104,7 @@ body{-webkit-font-smoothing:antialiased;-moz-osx-font-smoothing:grayscale;text-r
 </head><body><div id="rot"><div class="ph2">📱</div>Переверните телефон<span>Игра работает в горизонтальном режиме</span></div><noscript>Для игры нужен включённый JavaScript.</noscript>
 <div id="w"><canvas id="cv" width="800" height="400"></canvas>
 <button id="m" title="Музыка">🔊</button><div id="tl" class="tb"><button id="bj" title="Прыжок">▲</button><button id="bs" title="Подкат">▼</button></div><div id="tr" class="tb"><div id="ws"><button><canvas width="44" height="44"></canvas><small></small></button><button><canvas width="44" height="44"></canvas><small></small></button><button><canvas width="44" height="44"></canvas><small></small></button></div><button id="th" title="Бросок"><canvas id="thc" width="44" height="44"></canvas><small id="thn"></small></button></div>
-<div class="ov" id="nm"><h1 class="tt">СВИНЬИ<br>НА ХВОСТЕ</h1><div class="sub">Представьтесь, беглец! Имя попадёт в таблицу рекордов.</div><input id="un" class="nm" maxlength="28" placeholder="Ваше имя" autocomplete="off"><button id="nmgo" class="neon">ДАЛЕЕ ▶</button><button id="nmx" class="sc" style="display:none;opacity:.6;font-size:12px;padding:2px 10px;margin-top:8px">← назад</button><button id="adk" class="sc" style="opacity:.4;font-size:12px;padding:2px 10px;margin-top:10px">🔑 админ</button></div>
+<div class="ov" id="nm"><h1 class="tt">СВИНЬИ<br>НА ХВОСТЕ</h1><div class="sub">Представьтесь, беглец! Имя попадёт в таблицу рекордов.</div><input id="un" class="nm" maxlength="28" placeholder="Ваше имя" autocomplete="off"><button id="nmgo" class="neon">ДАЛЕЕ ▶</button><button id="nmx" class="sc" style="display:none;opacity:.6;font-size:12px;padding:2px 10px;margin-top:8px">← назад</button><div id="nme" class="sub" style="min-height:1.2em"></div><button id="adk" class="sc" style="opacity:.4;font-size:12px;padding:2px 10px;margin-top:10px">🔑 админ</button></div>
 <div class="ov h" id="st"><h1 class="tt">СВИНЬИ<br>НА ХВОСТЕ</h1><div class="sub">Лысый Профессор бежит. Фермер Демьян со стадом — следом!</div>
 <div class="cards"><div class="cd"><i>␣</i><b>ПРЫЖОК</b><span>Пробел / ↑ / тап<br>дважды — двойной</span></div><div class="cd"><i>↓</i><b>ПОДКАТ</b><span>Под бельё на верёвке</span></div><div class="cd"><i>E</i><b>БРОСОК</b><span>Q — смена оружия<br>сгущёнка · термос · VHS</span></div></div>
 <div class="cards"><div class="cd bad"><b>ОПАСНО (красное свечение)</b><span>ящики, кассеты, табуретки, лужи, балка (подкат!), телевизоры (двойной прыжок!)<br>Все предметы — в «📖 Справочнике»</span></div><div class="cd good"><b>БОНУСЫ (зелёное и золотое)</b><span>чай, мегафон, изолента, сгущёнка, термос (пробивает всё), тяжёлая VHS (оглушает)</span></div></div>
@@ -340,7 +341,15 @@ const newId=()=>{try{return crypto.randomUUID()}catch(e){return Date.now().toStr
 function profSave(n){PROF={id:PROF?PROF.id:newId(),name:n};try{localStorage.setItem(PK,JSON.stringify(PROF));localStorage.setItem('pname',n)}catch(e){}}
 function amUi(){$('amb').textContent=ADM()?'🚪 Выйти из админа':'🔑 Админ'}
 function login(n){PNAME=n;$('who').textContent='Игрок: '+n;hd('nm');sh('st');amUi()}
-nb.onclick=()=>{const v=cleanName($('un').value);if(!v){$('un').focus();return}if(v.toLowerCase()!==atfG())admClear();profSave(v);$('nmx').style.display='none';login(v);admSync()};
+nb.onclick=async()=>{const v=cleanName($('un').value);if(!v){$('un').focus();return}if(v.toLowerCase()!==atfG())admClear();
+ const old=PROF?PROF.name:'',ne=$('nme');
+ if(PROF&&old!==v&&!ATK(v)){nb.disabled=true;ne.textContent='Меняем ник…';
+  try{await api('/api/player/rename',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({player_id:PROF.id,new_nick:v,old_nick:old})},{onWait:()=>{ne.textContent='Подключение к серверу… он просыпается'}})}
+  catch(e){const c=e&&e.status;if(c==409){ne.textContent='Ник занят другим игроком';nb.disabled=false;return}if(c!=403&&c!=404&&c!=422){ne.textContent='Сервер недоступен, ник не изменён';nb.disabled=false;return}}
+  nb.disabled=false;ne.textContent='';const ol=old.toLowerCase(),fx=r=>String(r.username!=null?r.username:r.name).toLowerCase()==ol?Object.assign({},r,{username:v}):r;
+  qSet(qGet().map(x=>String(x.u).toLowerCase()==ol?Object.assign({},x,{u:v}):x));const lc=lbCacheGet();if(lc)lbCacheSet(lc.map(fx));
+  api('/api/scores').then(lbCacheSet).catch(()=>{})}
+ profSave(v);$('nmx').style.display='none';login(v);admSync()};
 $('nmx').onclick=()=>{$('nmx').style.display='none';hd('nm');sh('st')};
 $('chn').onclick=()=>{hd('st');sh('nm');$('un').value=PNAME;chk2();$('nmx').style.display=''};
 /* --- сервер рекордов (FastAPI на Render) --- */
@@ -379,7 +388,7 @@ let qBusy=null;
 function qFlush(v){if(qBusy)return qBusy;
  qBusy=(async()=>{let fails=0;
   for(;;){const a=qGet();if(!a.length)break;const it=a[0];
-   try{const d=await api('/api/scores',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},ATK(it.u)?{'X-Admin-Token':ATK(it.u)}:{}),body:JSON.stringify({username:it.u,score:it.s,distance:it.d})},
+   try{const d=await api('/api/scores',{method:'POST',headers:Object.assign({'Content-Type':'application/json'},ATK(it.u)?{'X-Admin-Token':ATK(it.u)}:{}),body:JSON.stringify({username:it.u,score:it.s,distance:it.d,player_id:it.p})},
      {onWait:()=>{if(v)v.textContent='Подключение к серверу… результат сохранён и отправится, как только он проснётся'}});
     qSet(qGet().filter(x=>x.id!==it.id));fails=0;
     if(v)v.textContent='✅ Результат отправлен в таблицу рекордов'+(d&&d.rank?' — место: '+d.rank:'');
@@ -405,7 +414,7 @@ $('amb').onclick=()=>{if(ADM()){admExit();return}
 $('apx').onclick=()=>{hd('ap');const f=apNo;apOk=apNo=null;if(f)f()};
 $('adk').onclick=()=>{const v=cleanName($('un').value);if(!v){$('un').focus();return}apOpen(v,()=>nb.click())};
 function postScore(sc,dist){const n=PNAME||'Игрок',v=$('sv');try{localStorage.setItem('pname',n)}catch(e){}
- qAdd({id:Date.now()+'-'+Math.random().toString(36).slice(2,7),u:n,s:sc,d:dist||0});
+ qAdd({id:Date.now()+'-'+Math.random().toString(36).slice(2,7),u:n,s:sc,d:dist||0,p:PROF?PROF.id:undefined});
  v.textContent='Результат сохранён — отправится на сервер, как только он проснётся';
  return qFlush(v)}
 /* ---- кэш таблицы рекордов: открывается мгновенно, даже если сервер спит ---- */
@@ -429,7 +438,9 @@ function show_rows(rows){const l=$('lbl');l.textContent='';
   if(me&&name.toLowerCase()===me)d.classList.add('me');
   d.appendChild(el('b','',medals[i]||(i+1)+'.'));d.appendChild(el('span','',name));if(r._p)d.appendChild(el('small','','⏳ отправляется'));
   if(m>0)d.appendChild(el('small','',m+' м'));
-  d.appendChild(el('em','',String(+r.score||0)));l.appendChild(d)})}
+  d.appendChild(el('em','',String(+r.score||0)));
+  if(ADM()&&r.id!=null&&!r._p){const x=el('button','dl','🗑');x.title='Удалить игрока из таблицы';x.onclick=async e=>{e.stopPropagation();if(!confirm('Удалить «'+name+'» из таблицы рекордов?'))return;x.disabled=true;try{await api('/api/admin/scores/'+encodeURIComponent(r.id)+'?all=true',{method:'DELETE',headers:{'X-Admin-Token':ATK()}});const q=await api('/api/scores');lbCacheSet(q);lbReq++;show_rows(lbMerge(q))}catch(er){x.disabled=false;x.textContent=er&&er.status==403?'⛔':'⚠'}};d.appendChild(x)}
+  l.appendChild(d)})}
 async function openLb(from){prev=from;['st','pz','ov','se'].forEach(hd);sh('lb');
  const l=$('lbl'),my=++lbReq,cached=lbCacheGet(),have=!!((cached&&cached.length)||qGet().length);let note=null;
  const setNote=t=>{if(my!==lbReq)return;if(!note){note=el('div','sub');l.appendChild(note)}note.textContent=t};
@@ -457,9 +468,15 @@ t=0;requestAnimationFrame(loop);setTimeout(music,500);
 
 /* ---------- КОМБО, ВРЕМЯ СУТОК, МЕТКИ ИГРОКОВ, ПОДЕЛИТЬСЯ ---------- */
 let cmb=0,cmT=0,mult=1,cs=0,lsh=0,riv=[],tsT=0,tsX='',popT=0,lastRun={m:0,sc:0};
-function xReset(){gacReset();cmb=cmT=cs=lsh=tsT=popT=0;mult=1;let rows=null;try{rows=lbCacheGet()}catch(e){}const me=(typeof PNAME=='string'?PNAME:'').toLowerCase();riv=(rows||[]).map(r=>({n:String(r.username!=null?r.username:(r.name!=null?r.name:'Игрок')).slice(0,28),m:Math.round(+r.distance||0),p:0})).filter(r=>r.m>0&&r.n.toLowerCase()!=me).sort((a,b)=>a.m-b.m)}
+let tmN=0,tmR=0,tmF=0;
+const topRows=()=>{let r=null;try{r=lbCacheGet()}catch(e){}return(r||[]).filter(x=>!lbAdm(x))},nmK=x=>String(x.username!=null?x.username:x.name).toLowerCase();
+function topIn(){if(ADM())return 0;const me=(PNAME||'').toLowerCase(),i=topRows().findIndex(x=>nmK(x)==me);return i>=0&&i<3?1:0}
+function topTick(k){if((tmN+=k)<60)return;tmN=0;if(++tmR>=30&&!tmF){tmR=0;tmF=1;api('/api/scores').then(lbCacheSet).catch(()=>{}).finally(()=>{tmF=0})}
+ const me=(PNAME||'').toLowerCase(),rows=topRows(),m=P.meters(),sc=m*10+P.teas()*50,mine=rows.find(x=>nmK(x)==me),a=!mine||sc>(+mine.score||0)?[sc,m]:[+mine.score||0,+mine.distance||0];
+ if(rows.filter(x=>nmK(x)!=me&&((+x.score||0)>a[0]||((+x.score||0)==a[0]&&(+x.distance||0)>a[1]))).length>=3)tmg=0}
+function xReset(){gacReset();tmg=ADM()?2:topIn();tmN=tmR=0;cmb=cmT=cs=lsh=tsT=popT=0;mult=1;let rows=null;try{rows=lbCacheGet()}catch(e){}const me=(typeof PNAME=='string'?PNAME:'').toLowerCase();riv=(rows||[]).map(r=>({n:String(r.username!=null?r.username:(r.name!=null?r.name:'Игрок')).slice(0,28),m:Math.round(+r.distance||0),p:0})).filter(r=>r.m>0&&r.n.toLowerCase()!=me).sort((a,b)=>a.m-b.m)}
 function combo(w){cmb++;cmT=300;const nm=Math.min(5,1+(cmb/3|0));if(nm>mult)popT=80;mult=nm;cs+=10*w*mult;lsh=Math.max(lsh,w==2?12:7)}
-function xTick(k){gacTick(k);lsh-=k;popT-=k;tsT-=k;if(hit>0){cmb=0;mult=1}else if(cmb>0&&(cmT-=k)<=0){cmb=0;mult=1}const m=dist/20;riv.forEach(r=>{if(!r.p&&m>=r.m){r.p=1;tsX='Обгон: '+r.n+' — '+r.m+' м!';tsT=200;fx={c:'255,210,60',t:14}}})}
+function xTick(k){gacTick(k);if(tmg==1)topTick(k);lsh-=k;popT-=k;tsT-=k;if(hit>0){cmb=0;mult=1}else if(cmb>0&&(cmT-=k)<=0){cmb=0;mult=1}const m=dist/20;riv.forEach(r=>{if(!r.p&&m>=r.m){r.p=1;tsX='Обгон: '+r.n+' — '+r.m+' м!';tsT=200;fx={c:'255,210,60',t:14}}})}
 const DK=[[0,255,150,60,0,0],[.4,255,150,60,0,0],[.52,255,110,50,.28,0],[.62,12,18,70,.58,1],[.82,12,18,70,.58,1],[.92,255,140,80,.2,0],[1,255,150,60,0,0]];
 function xT(tx,x,y,fs,col,al,ta){const h=HT;HT=0;c.save();c.globalAlpha=al;c.textAlign=ta;c.font='bold '+fs+'px Arial,Helvetica,sans-serif';c.lineWidth=Math.max(3,fs/5);c.lineJoin='round';c.miterLimit=2;c.strokeStyle='#000';c.fillStyle=col;c.strokeText(tx,x,y);c.fillText(tx,x,y);c.restore();HT=h}
 function xWorld(){if(S=='menu')return;const m=dist/20,u=(m%3000)/3000;let i=1;while(i<DK.length-1&&DK[i][0]<u)i++;const a=DK[i-1],b=DK[i],f=(u-a[0])/(b[0]-a[0]),L=j=>a[j]+(b[j]-a[j])*f;
@@ -475,7 +492,7 @@ const _over=over;over=function(){_over();const m=P.meters(),sc=m*10+P.teas()*50;
 $('shr').onclick=()=>{const tx='Свиньи на хвосте 🐷: пробежал '+lastRun.m+' м, набрал '+lastRun.sc+' очков! Сможешь лучше?'+(/^https?:/.test(location.protocol)?' '+location.href.split('#')[0]:''),b=$('shr'),ok=()=>{b.textContent='✔ Скопировано!';setTimeout(()=>{b.textContent='📋 Поделиться результатом'},1800)},fb=()=>{const t=document.createElement('textarea');t.value=tx;t.style.cssText='position:fixed;opacity:0';document.body.appendChild(t);t.select();try{document.execCommand('copy');ok()}catch(e){b.textContent='Не удалось скопировать'}t.remove()};if(navigator.clipboard&&navigator.clipboard.writeText)navigator.clipboard.writeText(tx).then(ok,fb);else fb()};
 /* ---------- ЗОЛОТЫЕ ЖЕЛУДИ (собираемая валюта) ---------- */
 const GACK='gacorns';
-let GACB=0,gacList=[],gacFx=[],gacRun=0,gacNx=500,magT=0,magM=0;
+let GACB=0,gacList=[],gacFx=[],gacRun=0,gacNx=500,magT=0,magM=0,tmg=0;
 function gacK(){return GACK+':'+(ADM()?'admin':PROF?PROF.id:'guest')}
 function gacLoad(){try{const k=gacK();let r=localStorage.getItem(k);if(r===null&&!ADM()&&PROF){const o=localStorage.getItem(GACK);if(o!==null){r=o;localStorage.setItem(k,o);localStorage.removeItem(GACK)}}const v=parseInt(r,10);if(isFinite(v)&&v>=0)return Math.min(v,1e9)}catch(e){}return null}
 function gacSwitch(){const v=gacLoad();GACB=v===null?0:v;gacUi()}
@@ -496,7 +513,7 @@ function gacSpawn(){const pat=Math.random()*3|0,n=pat==2?5:3+(Math.random()*3|0)
  for(let i=0;i<n;i++){const yy=pat==0?GY-42:pat==1?GY-105:GY-42-Math.sin(i/(n-1)*Math.PI)*90;gacList.push({x:860+i*34,y:yy,p:Math.random()*6,d:0})}
  gacNx=420+Math.random()*520}
 function gacTick(k){if(S!='play')return;
-  if(magT>0){magT-=k;gacList.forEach(a=>{if(a.d)return;const dx=PX-a.x,dy=(y-45)-a.y,d=Math.hypot(dx,dy);if(d>1&&d<230){const s=Math.min(d,(sp+9)*k);a.x+=dx/d*s;a.y+=dy/d*s}})}
+  {const mo=magT>0;if(mo)magT-=k;if(mo||tmg)gacList.forEach(a=>{if(a.d)return;const dx=PX-a.x,dy=(y-45)-a.y,d=Math.hypot(dx,dy);if(d>1&&d<230){const s=Math.min(d,(sp+9)*k);a.x+=dx/d*s;a.y+=dy/d*s}})}
  gacList.forEach(a=>{a.x-=sp*k;if(!a.d&&Math.hypot(a.x-PX,a.y-(y-45))<36){a.d=1;gacRun++;gacAdd(1);gacFx.push({x:a.x,y:a.y-18,t:40})}});
  gacList=gacList.filter(a=>!a.d&&a.x>-40);
  gacFx.forEach(f=>{f.t-=k;f.y-=.8*k});gacFx=gacFx.filter(f=>f.t>0);
@@ -506,7 +523,7 @@ function gacDraw(){gacList.forEach(a=>{const py=a.y+Math.sin(t*.1+a.x*.05)*3,sx=
 function gacHud(){if(S=='menu')return;c.save();pnl(590,8,108,46,'rgba(255,200,60,.55)');gacShape(c,610,29,.9,1);c.textAlign='left';c.font='bold 22px Impact,Arial';
  c.fillStyle='#000';c.fillText('\u00d7'+gacRun,627,37);c.fillStyle='#ffd23f';c.fillText('\u00d7'+gacRun,625,35);
  c.font='bold 10px Arial';c.fillStyle='#ffe08a';c.fillText('ВСЕГО '+GACB,600,49);
-  if(magT>0&&(S=='play'||S=='pause')){pnl(590,58,108,28,'rgba(255,90,90,.6)');c.font='bold 11px Arial';c.fillStyle='#ff9a8a';c.fillText('\uD83E\uDDF2 МАГНИТ  '+Math.ceil(magT/60)+' с',598,71);R(598,76,92*Math.max(0,Math.min(1,magT/(magM||1))),3,'#ff6a5a',2)}
+  if(magT>0&&(S=='play'||S=='pause')){pnl(590,58,108,28,'rgba(255,90,90,.6)');c.font='bold 11px Arial';c.fillStyle='#ff9a8a';c.fillText('\uD83E\uDDF2 МАГНИТ  '+Math.ceil(magT/60)+' с',598,71);R(598,76,92*Math.max(0,Math.min(1,magT/(magM||1))),3,'#ff6a5a',2)}else if(tmg&&(S=='play'||S=='pause')){pnl(590,58,108,28,'rgba(255,200,60,.6)');c.font='bold 11px Arial';c.fillStyle='#ffd23f';c.fillText(tmg==2?'\uD83E\uDDF2 МАГНИТ АДМИН ∞':'\uD83E\uDDF2 МАГНИТ ТОП-3 ∞',598,71)}
   c.restore()}
 function gacCard(){const d=el('div','cd gold');d.appendChild(el('b','n','+'+gacRun));d.appendChild(el('span','','ЖЁЛУДЕЙ · всего '+GACB));$('stat').appendChild(d)}
 
