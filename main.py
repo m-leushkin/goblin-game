@@ -18,15 +18,19 @@
 
 GET /api/scores?period=all|week[&limit=N] — за всё время (по умолчанию) или за последние 7 дней;
 без limit возвращаются ВСЕ обычные игроки.
-POST /api/scores — результат; с player_id у игрока ровно одна строка (ник и лучший результат обновляются).
-POST /api/player/rename — {"player_id", "new_nick"[, "old_nick"]}: смена ника в той же строке.
+POST /api/scores — результат; у игрока одна строка: с player_id ищется по нему, без — по нику.
+POST /api/player/rename — {"player_id", "old_nick", "new_nick"}: смена ника в той же строке.
 DELETE /api/admin/scores/{id}[?all=true] — удаление записи обычного игрока (только админ).
+WS /ws/duel — онлайн-дуэль 1 на 1 (create / join / quick; state, dead → result); комнаты в памяти.
 """
+import asyncio
 import hashlib
 import hmac
+import json
 import math
 import os
 import re
+import secrets
 import time
 from collections import defaultdict, deque
 from contextlib import contextmanager
@@ -38,7 +42,7 @@ import psycopg2
 from psycopg2.extras import RealDictCursor
 from psycopg2.pool import ThreadedConnectionPool
 
-from fastapi import FastAPI, Header, HTTPException, Query, Request
+from fastapi import FastAPI, Header, HTTPException, Query, Request, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import BaseModel, Field
@@ -202,7 +206,7 @@ class ScoreIn(BaseModel):
 class RenameIn(BaseModel):
     player_id: str = Field(min_length=1, max_length=100)
     new_nick: str = Field(min_length=1, max_length=100)
-    # прежний ник: нужен, если записи игрока ещё не привязаны к player_id
+    # прежний ник: по нему ищутся записи, ещё не привязанные к player_id
     old_nick: Optional[str] = Field(default=None, max_length=100)
 
 
@@ -287,11 +291,32 @@ def best_first(rows: list) -> list:
     return sorted(rows, key=lambda r: (-r["score"], -r["distance"], r["id"]))
 
 
-def save_player_score(cur, pid: str, name: str, ukey: str, score: int, distance: float, ts: str):
-    """Одна строка на player_id: ищет по player_id, обновляет ник и лучший результат.
+def keep_best(cur, rows: list, name: str, ukey: str, pid: Optional[str],
+              score: int, distance: float, ts: str) -> int:
+    """Оставляет из rows одну лучшую строку (остальные удаляет), обновляет ник и player_id;
+    очки, дистанция и время меняются только если новый результат лучше."""
+    rows = best_first(rows)
+    keep = rows[0]
+    extra = [r["id"] for r in rows[1:]]
+    if extra:
+        cur.execute("DELETE FROM scores WHERE id = ANY(%s)", (extra,))
+    if (score, distance) > (keep["score"], keep["distance"]):
+        cur.execute(
+            "UPDATE scores SET username = %s, ukey = %s, player_id = COALESCE(%s, player_id), "
+            "score = %s, distance = %s, timestamp = %s WHERE id = %s",
+            (name, ukey, pid, score, distance, ts, keep["id"]),
+        )
+    else:
+        cur.execute(
+            "UPDATE scores SET username = %s, ukey = %s, player_id = COALESCE(%s, player_id) WHERE id = %s",
+            (name, ukey, pid, keep["id"]),
+        )
+    return keep["id"]
 
-    Возвращает (id строки, текст ошибки или None).
-    """
+
+def save_player_score(cur, pid: str, name: str, ukey: str, score: int, distance: float, ts: str):
+    """С player_id: строка ищется строго по нему; без неё у этого игрока строк ещё нет —
+    подхватываются старые записи с таким ником без player_id. Возвращает (id, ошибка)."""
     lock(cur, "p:" + pid, "u:" + ukey)
     cur.execute("SELECT id, score, distance, ukey FROM scores WHERE player_id = %s", (pid,))
     own = cur.fetchall()
@@ -301,12 +326,11 @@ def save_player_score(cur, pid: str, name: str, ukey: str, score: int, distance:
     )
     if cur.fetchone():
         return None, "Ник занят другим игроком"
-    # старые записи с таким ником без player_id переходят к игроку
     cur.execute("SELECT id, score, distance, ukey FROM scores WHERE ukey = %s AND player_id IS NULL", (ukey,))
     legacy = cur.fetchall()
     if own and legacy and not any(r["ukey"] == ukey for r in own):
         return None, "Ник занят другим игроком"
-    rows = best_first(own + legacy)
+    rows = own + legacy
     if not rows:
         cur.execute(
             "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
@@ -314,22 +338,22 @@ def save_player_score(cur, pid: str, name: str, ukey: str, score: int, distance:
             (name, score, distance, ts, ukey, pid),
         )
         return cur.fetchone()["id"], None
-    keep = rows[0]
-    extra = [r["id"] for r in rows[1:]]
-    if extra:
-        cur.execute("DELETE FROM scores WHERE id = ANY(%s)", (extra,))
-    if (score, distance) > (keep["score"], keep["distance"]):
+    return keep_best(cur, rows, name, ukey, pid, score, distance, ts), None
+
+
+def save_nick_score(cur, name: str, ukey: str, score: int, distance: float, ts: str) -> int:
+    """Без player_id: строка ищется по нику; рекорд обновляется только если он лучше."""
+    lock(cur, "u:" + ukey)
+    cur.execute("SELECT id, score, distance, ukey FROM scores WHERE ukey = %s AND player_id IS NULL", (ukey,))
+    rows = cur.fetchall()
+    if not rows:
         cur.execute(
-            "UPDATE scores SET username = %s, ukey = %s, player_id = %s, score = %s, distance = %s, "
-            "timestamp = %s WHERE id = %s",
-            (name, ukey, pid, score, distance, ts, keep["id"]),
+            "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
+            "VALUES (%s, %s, %s, %s, %s, NULL) RETURNING id",
+            (name, score, distance, ts, ukey),
         )
-    else:
-        cur.execute(
-            "UPDATE scores SET username = %s, ukey = %s, player_id = %s WHERE id = %s",
-            (name, ukey, pid, keep["id"]),
-        )
-    return keep["id"], None
+        return cur.fetchone()["id"]
+    return keep_best(cur, rows, name, ukey, None, score, distance, ts)
 
 
 @app.post("/api/scores", status_code=201)
@@ -350,13 +374,15 @@ def add_score(item: ScoreIn, request: Request, x_admin_token: Optional[str] = He
             new_id, err = save_player_score(cur, pid, name, ukey, item.score, distance, ts)
             if err:
                 return JSONResponse({"detail": err}, status_code=409)
-        else:
+        elif is_admin_nick:
             cur.execute(
                 "INSERT INTO scores (username, score, distance, timestamp, ukey, player_id) "
-                "VALUES (%s, %s, %s, %s, %s, %s) RETURNING id",
-                (name, item.score, distance, ts, ukey, None),
+                "VALUES (%s, %s, %s, %s, %s, NULL) RETURNING id",
+                (name, item.score, distance, ts, ukey),
             )
             new_id = cur.fetchone()["id"]
+        else:
+            new_id = save_nick_score(cur, name, ukey, item.score, distance, ts)
         rank = None
         if not is_admin_nick:
             cur.execute("SELECT score, distance FROM scores WHERE id = %s", (new_id,))
@@ -385,38 +411,28 @@ def rename_player(item: RenameIn, request: Request):
         return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
     with db() as cur:
         lock(cur, "p:" + pid, "u:" + ukey, *(["u:" + old_ukey] if old_ukey else []))
+        # 1) строки игрока строго по player_id
         cur.execute("SELECT id, score, distance, ukey FROM scores WHERE player_id = %s", (pid,))
-        own = cur.fetchall()
-        if not own and old_ukey:  # записи ещё не привязаны к player_id — берём по прежнему нику
+        rows = {r["id"]: r for r in cur.fetchall()}
+        # 2) не привязанные к player_id строки под прежним ником и под ником уже найденных строк
+        keys = {r["ukey"] for r in rows.values()} | ({old_ukey} if old_ukey else set())
+        if keys:
             cur.execute(
-                "SELECT id, score, distance, ukey FROM scores WHERE ukey = %s AND player_id IS NULL",
-                (old_ukey,),
+                "SELECT id, score, distance, ukey FROM scores WHERE ukey = ANY(%s) AND player_id IS NULL",
+                (list(keys),),
             )
-            own = cur.fetchall()
-        if not own:
+            rows.update({r["id"]: r for r in cur.fetchall()})
+        if not rows:
             return JSONResponse({"detail": "Игрок не найден"}, status_code=404)
-        if ADMIN_UKEY and any(r["ukey"] == ADMIN_UKEY for r in own):
+        if ADMIN_UKEY and any(r["ukey"] == ADMIN_UKEY for r in rows.values()):
             return JSONResponse({"detail": "Доступ запрещён"}, status_code=403)
-        # хвосты со старым ником без player_id сливаем в ту же строку, чтобы дубль не остался
-        cur.execute(
-            "SELECT id, score, distance, ukey FROM scores WHERE ukey = ANY(%s) AND player_id IS NULL",
-            (list({r["ukey"] for r in own}),),
-        )
-        merged = {r["id"]: r for r in own}
-        merged.update({r["id"]: r for r in cur.fetchall()})
-        rows = best_first(list(merged.values()))
-        ids = [r["id"] for r in rows]
+        ids = list(rows)
         cur.execute("SELECT 1 FROM scores WHERE ukey = %s AND id <> ALL(%s) LIMIT 1", (ukey, ids))
         if cur.fetchone():
             return JSONResponse({"detail": "Ник занят другим игроком"}, status_code=409)
-        keep = rows[0]
-        if len(ids) > 1:
-            cur.execute("DELETE FROM scores WHERE id = ANY(%s)", (ids[1:],))
-        cur.execute(
-            "UPDATE scores SET username = %s, ukey = %s, player_id = %s WHERE id = %s",
-            (name, ukey, pid, keep["id"]),
-        )
-    return {"ok": True, "player_id": pid, "username": name, "id": keep["id"], "updated": 1}
+        best = best_first(list(rows.values()))[0]
+        keep_id = keep_best(cur, list(rows.values()), name, ukey, pid, best["score"], best["distance"], "")
+    return {"ok": True, "player_id": pid, "username": name, "id": keep_id, "updated": 1}
 
 
 @app.post("/api/admin/set_score")
@@ -504,6 +520,199 @@ def top_scores(
         d.update(place=i, is_admin=False, is_pinned=False)
         out.append(d)
     return out
+
+
+# ---------- онлайн-дуэль 1 на 1 (WebSocket /ws/duel); комнаты только в памяти ----------
+MAX_ROOMS = 1000
+COUNTDOWN = 3
+IDLE = {"lobby": 30, "wait": 300, "play": 20}   # сек без сообщений до разрыва
+
+
+class Player:
+    __slots__ = ("ws", "nick", "skin", "room", "dist", "score")
+
+    def __init__(self, ws: WebSocket, nick: str, skin: str):
+        self.ws, self.nick, self.skin, self.room, self.dist, self.score = ws, nick, skin, None, 0.0, 0
+
+
+class Room:
+    __slots__ = ("code", "public", "players", "state", "seed", "task")
+
+    def __init__(self, code: str, public: bool):
+        self.code, self.public, self.players, self.state, self.seed, self.task = code, public, [], "wait", 0, None
+
+
+rooms: dict[str, Room] = {}
+
+
+def new_code() -> Optional[str]:
+    for n in (4, 5):
+        for _ in range(30):
+            code = "".join(secrets.choice("0123456789") for _ in range(n))
+            if code not in rooms:
+                return code
+    return None
+
+
+def num(v, lo: float, hi: float) -> float:
+    try:
+        v = float(v)
+    except (TypeError, ValueError):
+        return lo
+    return min(max(v, lo), hi) if math.isfinite(v) else lo
+
+
+async def send(p: Player, data: dict) -> None:
+    try:
+        await p.ws.send_json(data)
+    except Exception:
+        pass
+
+
+def drop_room(room: Room) -> None:
+    if room.task and not room.task.done():
+        room.task.cancel()
+    room.task = None
+    if rooms.get(room.code) is room:
+        del rooms[room.code]
+
+
+async def start_room(room: Room) -> None:
+    room.state, room.seed = "countdown", secrets.randbits(31)
+    a, b = room.players
+    for me, op in ((a, b), (b, a)):
+        await send(me, {"type": "start", "seed": room.seed, "countdown": COUNTDOWN, "code": room.code,
+                        "opponent": {"nick": op.nick, "skin": op.skin}})
+    room.task = asyncio.create_task(go_later(room))
+
+
+async def go_later(room: Room) -> None:
+    await asyncio.sleep(COUNTDOWN)
+    if room.state == "countdown":
+        room.state = "play"
+        for p in list(room.players):
+            await send(p, {"type": "go"})
+
+
+async def finish(room: Room, loser: Optional[Player], reason: str) -> None:
+    if room.state == "done":
+        return
+    room.state = "done"
+    players = list(room.players)
+    drop_room(room)
+    win = next((p for p in players if p is not loser), None) if loser else None
+    for p in players:
+        op = next((q for q in players if q is not p), None)
+        await send(p, {"type": "result", "reason": reason, "winner": win.nick if win else None, "won": p is win,
+                       "you": {"nick": p.nick, "distance": p.dist, "score": p.score},
+                       "opponent": {"nick": op.nick, "distance": op.dist, "score": op.score} if op else None})
+        p.room = None
+        try:
+            await p.ws.close()
+        except Exception:
+            pass
+
+
+async def leave(p: Player) -> None:
+    room, p.room = p.room, None
+    if not room or room.state == "done":
+        return
+    if room.state in ("countdown", "play"):
+        p.room = room
+        await finish(room, p, "left")
+        p.room = None
+        return
+    if p in room.players:
+        room.players.remove(p)
+    if not room.players:
+        drop_room(room)
+
+
+def make_room(p: Player, public: bool) -> Optional[Room]:
+    code = new_code() if len(rooms) < MAX_ROOMS else None
+    if not code:
+        return None
+    room = rooms[code] = Room(code, public)
+    room.players.append(p)
+    p.room = room
+    return room
+
+
+@app.websocket("/ws/duel")
+async def duel(ws: WebSocket):
+    await ws.accept()
+    p = Player(ws, "Игрок", "")
+    try:
+        while True:
+            phase = "lobby" if not p.room else "wait" if p.room.state == "wait" else "play"
+            try:
+                raw = await asyncio.wait_for(ws.receive_text(), IDLE[phase])
+            except asyncio.TimeoutError:
+                await ws.close(code=4000)
+                break
+            if len(raw) > 1024:
+                continue
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            if not isinstance(msg, dict):
+                continue
+            act = msg.get("action") or msg.get("type")
+            room = p.room
+            if act == "ping":
+                await send(p, {"type": "pong"})
+            elif act == "leave":
+                await leave(p)
+                await ws.close()
+                break
+            elif room is None and act in ("create", "join", "quick"):
+                p.nick = clean_name(str(msg.get("nick") or ""))
+                p.skin = re.sub(r"[^\w-]", "", str(msg.get("skin") or ""))[:20]
+                if act == "join":
+                    code = str(msg.get("code") or "").strip()
+                    room = rooms.get(code)
+                    if not room:
+                        await send(p, {"type": "error", "detail": "Комната не найдена"})
+                        continue
+                    if room.state != "wait" or len(room.players) >= 2:
+                        await send(p, {"type": "error", "detail": "Комната занята"})
+                        continue
+                    room.players.append(p)
+                    p.room = room
+                else:
+                    room = next((r for r in rooms.values() if act == "quick" and r.public and r.state == "wait"
+                                 and len(r.players) == 1), None)
+                    if room:
+                        room.players.append(p)
+                        p.room = room
+                    else:
+                        room = make_room(p, act == "quick" or bool(msg.get("public")))
+                        if not room:
+                            await send(p, {"type": "error", "detail": "Сервер занят, попробуйте позже"})
+                            continue
+                if len(room.players) == 2:
+                    await start_room(room)
+                else:
+                    await send(p, {"type": "waiting", "code": room.code, "public": room.public})
+            elif room and room.state in ("countdown", "play") and act == "state":
+                p.dist = num(msg.get("distance"), 0, MAX_DISTANCE)
+                p.score = int(num(msg.get("score"), 0, MAX_SCORE))
+                op = next((q for q in room.players if q is not p), None)
+                if op:
+                    await send(op, {"type": "state", "y": num(msg.get("y"), -2000, 2000), "distance": p.dist,
+                                    "score": p.score, "alive": bool(msg.get("alive", True))})
+            elif room and room.state == "play" and act == "dead":
+                p.dist = num(msg.get("distance"), p.dist, MAX_DISTANCE)
+                p.score = int(num(msg.get("score"), p.score, MAX_SCORE))
+                await finish(room, p, "dead")
+                break
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        await leave(p)
 
 
 INDEX = Path(__file__).with_name("index.html")   # index.html лежит рядом с main.py
